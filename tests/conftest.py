@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, AsyncMock
 from typing import Dict, Any
 from urllib.parse import urlparse, urlunparse
 
-import httpx
 import psycopg2
 import psycopg2.extras
 
@@ -168,8 +167,8 @@ def mock_ctx(mock_credentials):
     """Create a mock MCP context with lifespan state."""
     ctx = MagicMock()
     ctx.request_context = MagicMock()
-    ctx.request_context.lifespan_state = {
-        "client": httpx.AsyncClient(),
+    ctx.request_context.lifespan_context = {
+        "client": AsyncMock(),
         "credentials": mock_credentials,
     }
     return ctx
@@ -180,8 +179,8 @@ def mock_ctx_no_key():
     """Create a mock MCP context without credentials."""
     ctx = MagicMock()
     ctx.request_context = MagicMock()
-    ctx.request_context.lifespan_state = {
-        "client": httpx.AsyncClient(),
+    ctx.request_context.lifespan_context = {
+        "client": AsyncMock(),
         "credentials": {},
     }
     return ctx

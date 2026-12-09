@@ -103,12 +103,6 @@ class BearerAuthMiddleware:
         )
         await response(scope, receive, send)
 
-# ---------------------------------------------------------------------------
-# Module-level state (set by lifespan)
-# ---------------------------------------------------------------------------
-
-_http_client: httpx.AsyncClient | None = None
-_credentials: dict = {}
 
 # ---------------------------------------------------------------------------
 # Credentials management
@@ -717,23 +711,20 @@ async def _auto_verify(
 
 
 # ---------------------------------------------------------------------------
-# Lifespan — shared httpx client + credential loading
+# MCP session lifespan
 # ---------------------------------------------------------------------------
 
 
 @asynccontextmanager
 async def app_lifespan(app):
-    """Initialise an httpx client and load credentials once at startup.
+    """Initialize session-scoped HTTP client and credentials."""
+    credentials = _load_credentials()
 
-    Args:
-        app: The FastMCP application instance (required by MCP lifespan protocol).
-    """
-    global _http_client, _credentials
-    _credentials = _load_credentials()
     async with httpx.AsyncClient() as client:
-        _http_client = client
-        yield {"client": client, "credentials": _credentials}
-    _http_client = None
+        yield {
+            "client": client,
+            "credentials": credentials,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -768,18 +759,19 @@ async def health_check(request):
 
 
 def _get_client(ctx: Context) -> httpx.AsyncClient:
-    if _http_client is None:
-        raise RuntimeError("HTTP client not initialized — lifespan not started")
-    return _http_client
+    return ctx.request_context.lifespan_context["client"]
 
 
 def _get_api_key(ctx: Context) -> str:
-    key = _credentials.get("api_key", "")
+    credentials = ctx.request_context.lifespan_context["credentials"]
+    key = credentials.get("api_key", "")
+
     if not key:
         raise ValueError(
             "No Moltbook API key found. Set MOLTBOOK_API_KEY env var or "
             "mount credentials.json at /app/config/credentials.json"
         )
+
     return key
 
 
@@ -1423,7 +1415,7 @@ async def moltbook_update_identity(params: MoltbookUpdateIdentityInput, ctx: Con
         str: JSON confirmation with the new version number, or an error message.
     """
     client = _get_client(ctx)
-    agent_name = _credentials.get("agent_name", "unknown")
+    agent_name = ctx.request_context.lifespan_context["credentials"].get("agent_name", "unknown")
 
     url = f"{DASHBOARD_API_URL}/api/prompts"
     body = {

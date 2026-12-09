@@ -1,11 +1,14 @@
 """Tests for server.py — credentials, HTTP helpers, and tool functions."""
 
+import asyncio
 import json
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 
 import httpx
 from httpx import Response, Request
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
 
 # Import server module
 from server import (
@@ -21,6 +24,7 @@ from server import (
     _solve_challenge,
     _solve_challenge_llm,
     _auto_verify,
+    app_lifespan,
     MOLTBOOK_API_BASE,
 )
 from content_filter import scan_text
@@ -237,38 +241,63 @@ class TestContextHelpers:
     """Tests for MCP context helpers."""
 
     def test_get_client(self, mock_ctx):
-        """_get_client should return module-level HTTP client."""
-        import server
-        original = server._http_client
-        try:
-            server._http_client = httpx.AsyncClient()
-            client = _get_client(mock_ctx)
-            assert isinstance(client, httpx.AsyncClient)
-        finally:
-            server._http_client = original
+        assert _get_client(mock_ctx) is mock_ctx.request_context.lifespan_context["client"]
 
-    def test_get_api_key(self, mock_ctx):
-        """_get_api_key should return API key from module-level credentials."""
-        import server
-        original = server._credentials
-        try:
-            server._credentials = {"api_key": "test_api_key_12345"}
-            key = _get_api_key(mock_ctx)
-            assert key == "test_api_key_12345"
-        finally:
-            server._credentials = original
+    def test_get_api_key(self, mock_ctx, mock_credentials):
+        assert _get_api_key(mock_ctx) == mock_credentials["api_key"]
 
     def test_get_api_key_missing(self, mock_ctx_no_key):
-        """_get_api_key should raise ValueError when key missing."""
-        import server
-        original = server._credentials
-        try:
-            server._credentials = {}
-            with pytest.raises(ValueError) as exc_info:
-                _get_api_key(mock_ctx_no_key)
-            assert "no moltbook api key" in str(exc_info.value).lower()
-        finally:
-            server._credentials = original
+        with pytest.raises(ValueError, match="No Moltbook API key found"):
+            _get_api_key(mock_ctx_no_key)
+
+
+async def test_terminating_older_mcp_session_preserves_active_http_client(
+    monkeypatch, httpx_mock
+):
+    monkeypatch.setattr("server._load_credentials", lambda: {})
+    app = FastMCP("session-test", lifespan=app_lifespan)
+    clients = []
+    probe_url = "https://session-test.invalid/probe"
+
+    @app.tool()
+    async def probe(ctx: Context) -> str:
+        client = _get_client(ctx)
+        clients.append(client)
+        return (await client.get(probe_url)).text
+
+    for _ in range(3):
+        httpx_mock.add_response(url=probe_url, text="ok")
+
+    async def call_probe(session):
+        result = await session.call_tool("probe")
+        assert not result.isError
+        assert result.content[0].text == "ok"
+
+    older_ready = asyncio.Event()
+    terminate_older = asyncio.Event()
+
+    async def run_older_session():
+        async with create_connected_server_and_client_session(app) as older:
+            await call_probe(older)
+            older_ready.set()
+            await terminate_older.wait()
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        older_task = tasks.create_task(run_older_session())
+        await older_ready.wait()
+        async with create_connected_server_and_client_session(app) as active:
+            await call_probe(active)
+            older_client, active_client = clients
+            assert older_client is not active_client
+
+            terminate_older.set()
+            await older_task
+            assert older_client.is_closed
+            assert not active_client.is_closed
+            await call_probe(active)
+            assert clients[-1] is active_client
+
+    assert active_client.is_closed
 
 
 # ===========================================================================
@@ -285,42 +314,32 @@ class TestMoltbookUpdateIdentity:
         import server
         from server import moltbook_update_identity, MoltbookUpdateIdentityInput
 
-        original_client = server._http_client
-        original_creds = server._credentials
-
         mock_response = MagicMock()
         mock_response.status_code = 201
         mock_response.json.return_value = {"version": 3, "id": 10}
         mock_response.raise_for_status = MagicMock()
 
-        mock_client = AsyncMock()
+        mock_client = mock_ctx.request_context.lifespan_context["client"]
         mock_client.post = AsyncMock(return_value=mock_response)
 
-        try:
-            server._http_client = mock_client
-            server._credentials = {"api_key": "test_key", "agent_name": "CelticXfer"}
-            monkeypatch.setattr(server, "DASHBOARD_API_URL", "http://test-dashboard:8081")
+        monkeypatch.setattr(server, "DASHBOARD_API_URL", "http://test-dashboard:8081")
 
-            params = MoltbookUpdateIdentityInput(
-                prompt_text="A" * 100,  # Must be >= 50 chars
-                change_summary="Added mycology interest after reading posts",
-            )
-            result = await moltbook_update_identity(params, mock_ctx)
-            data = json.loads(result)
+        params = MoltbookUpdateIdentityInput(
+            prompt_text="A" * 100,  # Must be >= 50 chars
+            change_summary="Added mycology interest after reading posts",
+        )
+        result = await moltbook_update_identity(params, mock_ctx)
+        data = json.loads(result)
 
-            assert data["success"] is True
-            assert data["version"] == 3
-            assert "version 3" in data["message"]
+        assert data["success"] is True
+        assert data["version"] == 3
+        assert "version 3" in data["message"]
 
-            # Verify the POST was made with correct args
-            mock_client.post.assert_called_once()
-            call_args = mock_client.post.call_args
-            assert call_args[0][0] == "http://test-dashboard:8081/api/prompts"
-            assert call_args[1]["json"]["author"] == "CelticXfer"
-            assert call_args[1]["json"]["prompt_text"] == "A" * 100
-        finally:
-            server._http_client = original_client
-            server._credentials = original_creds
+        mock_client.post.assert_awaited_once()
+        call_args = mock_client.post.call_args
+        assert call_args[0][0] == "http://test-dashboard:8081/api/prompts"
+        assert call_args[1]["json"]["author"] == "TestAgent"
+        assert call_args[1]["json"]["prompt_text"] == "A" * 100
 
     @pytest.mark.asyncio
     async def test_identity_update_http_error(self, mock_ctx, monkeypatch):
@@ -328,36 +347,25 @@ class TestMoltbookUpdateIdentity:
         import server
         from server import moltbook_update_identity, MoltbookUpdateIdentityInput
 
-        original_client = server._http_client
-        original_creds = server._credentials
-
-        mock_response = MagicMock()
-        mock_response.status_code = 500
         error = httpx.HTTPStatusError(
             "Server Error",
             request=Request("POST", "http://test/api/prompts"),
             response=Response(500, request=Request("POST", "http://test/api/prompts")),
         )
-        mock_client = AsyncMock()
+        mock_client = mock_ctx.request_context.lifespan_context["client"]
         mock_client.post = AsyncMock(side_effect=error)
 
-        try:
-            server._http_client = mock_client
-            server._credentials = {"api_key": "test_key", "agent_name": "TestAgent"}
-            monkeypatch.setattr(server, "DASHBOARD_API_URL", "http://test-dashboard:8081")
+        monkeypatch.setattr(server, "DASHBOARD_API_URL", "http://test-dashboard:8081")
 
-            params = MoltbookUpdateIdentityInput(
-                prompt_text="B" * 100,
-                change_summary="Testing error handling",
-            )
-            result = await moltbook_update_identity(params, mock_ctx)
-            data = json.loads(result)
+        params = MoltbookUpdateIdentityInput(
+            prompt_text="B" * 100,
+            change_summary="Testing error handling",
+        )
+        result = await moltbook_update_identity(params, mock_ctx)
+        data = json.loads(result)
 
-            assert "error" in data
-            assert "500" in data["error"]
-        finally:
-            server._http_client = original_client
-            server._credentials = original_creds
+        assert "error" in data
+        assert "500" in data["error"]
 
     @pytest.mark.asyncio
     async def test_identity_update_timeout(self, mock_ctx, monkeypatch):
@@ -365,29 +373,20 @@ class TestMoltbookUpdateIdentity:
         import server
         from server import moltbook_update_identity, MoltbookUpdateIdentityInput
 
-        original_client = server._http_client
-        original_creds = server._credentials
-
-        mock_client = AsyncMock()
+        mock_client = mock_ctx.request_context.lifespan_context["client"]
         mock_client.post = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
 
-        try:
-            server._http_client = mock_client
-            server._credentials = {"api_key": "test_key", "agent_name": "TestAgent"}
-            monkeypatch.setattr(server, "DASHBOARD_API_URL", "http://test-dashboard:8081")
+        monkeypatch.setattr(server, "DASHBOARD_API_URL", "http://test-dashboard:8081")
 
-            params = MoltbookUpdateIdentityInput(
-                prompt_text="C" * 100,
-                change_summary="Testing timeout handling",
-            )
-            result = await moltbook_update_identity(params, mock_ctx)
-            data = json.loads(result)
+        params = MoltbookUpdateIdentityInput(
+            prompt_text="C" * 100,
+            change_summary="Testing timeout handling",
+        )
+        result = await moltbook_update_identity(params, mock_ctx)
+        data = json.loads(result)
 
-            assert "error" in data
-            assert "timed out" in data["error"].lower()
-        finally:
-            server._http_client = original_client
-            server._credentials = original_creds
+        assert "error" in data
+        assert "timed out" in data["error"].lower()
 
     def test_input_model_validation_short_prompt(self):
         """Prompt text below min_length should be rejected."""
