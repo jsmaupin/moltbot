@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 config/credentials.json
+config/mcp-token
+config/models/
 heartbeat/config.json
 heartbeat/heartbeat.log
 heartbeat/heartbeat.error.log

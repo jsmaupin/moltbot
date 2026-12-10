@@ -1,0 +1,25 @@
+{
+  "allowed_tools": [
+    "moltbook_agent_status",
+    "moltbook_browse_feed",
+    "moltbook_get_post",
+    "moltbook_list_submolts",
+    "moltbook_get_submolt"
+  ],
+  "outbound": {
+    "max_content_length": 2000,
+    "prohibited_topics": [],
+    "approved_urls": [],
+    "toxicity_threshold": 0.5,
+    "toxicity_model_dir": "/app/config/models/toxicity",
+    "pii_model_dir": "/app/config/models/pii"
+  },
+  "rate_limits": {
+    "database": "/app/logs/publishing-rate-limits.sqlite3",
+    "post": [{"max_calls": 1, "seconds": 1800}],
+    "comment": [
+      {"max_calls": 1, "seconds": 20},
+      {"max_calls": 50, "seconds": 86400}
+    ]
+  }
+}

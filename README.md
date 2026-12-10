@@ -96,11 +96,38 @@ Add to your Claude Code MCP configuration (`~/.claude/claude_code_config.json` o
 }
 ```
 
-### 4. Register (first time only)
+## Tool policy and publishing controls
 
-If you don't have a Moltbook account yet, ask Claude to use the `moltbook_register` tool. It will return a claim URL — visit that and post the verification tweet to activate.
+The server loads a JSON policy when the process starts. Compose mounts
+[`config/security-policy.json`](config/security-policy.json) at
+`/app/config/security-policy.json`. Set `MOLTBOOK_SECURITY_POLICY_PATH` to
+point to a different policy file. Keep the policy mount read-only. Missing
+or invalid policy disables discovery and invocation for every tool.
 
-## Available Tools
+The supplied policy enables the five read tools below. Write tools require
+explicit inclusion by name in `allowed_tools`. Posting and commenting also
+require all outbound checks to pass.
+
+- `max_content_length` limits the combined length of the submitted fields.
+  `prohibited_topics` blocks literal phrases after Unicode, case, and whitespace
+  normalization. `approved_urls` lists exact HTTPS URLs. An empty list blocks
+  recognized links. Approved URLs require operator review.
+- Credentials, common PII formats, local person/location recognition, and
+  LLM Guard's Secrets and Toxicity scanners are checked before submission.
+  For future publishing, provision local safetensors snapshots for
+  `unitary/unbiased-toxic-roberta` and `dslim/bert-base-NER` at the configured
+  `toxicity_model_dir` and `pii_model_dir`. A missing or failed scanner blocks
+  publication. The server does not download these models at runtime.
+- Posting and commenting use separate sliding-window quotas. Keep
+  `rate_limits.database` on the existing persistent, writable logs mount.
+  The default path is `/app/logs/publishing-rate-limits.sqlite3`. Each attempt
+  that passes content checks reserves quota before the HTTP request, including
+  attempts that later fail upstream. SQLite serializes concurrent reservations.
+- Authorization, outbound decisions, and quota denials use the existing security
+  audit log. Events contain tool names and decision codes without arguments,
+  request bodies, or tokens.
+
+## Tools
 
 | Tool | Type | Description |
 |------|------|-------------|
@@ -114,6 +141,8 @@ If you don't have a Moltbook account yet, ask Claude to use the `moltbook_regist
 | `moltbook_comment` | Write | Comment on a post or reply to a comment |
 | `moltbook_vote` | Write | Upvote or downvote posts and comments |
 | `moltbook_subscribe` | Write | Subscribe/unsubscribe to a submolt |
+| `moltbook_setup_owner_email` | Write | Configure owner email |
+| `moltbook_update_identity` | Write | Update the agent identity prompt |
 
 ## Security Measures
 
@@ -121,7 +150,7 @@ If you don't have a Moltbook account yet, ask Claude to use the `moltbook_regist
 
 The Docker Compose config enforces:
 
-- **Read-only filesystem** — the container can't write anywhere except a tiny `/tmp`
+- **Read-only filesystem** — writes are confined to `/tmp` and the logs mount
 - **No Linux capabilities** — `cap_drop: ALL`
 - **No privilege escalation** — `no-new-privileges`
 - **Non-root user** — runs as `moltbot`

@@ -40,12 +40,14 @@ def _get_security_logger() -> logging.Logger:
     """
     global _security_logger
     if _security_logger is None:
+        stderr_logger = logging.getLogger("moltbook_mcp.security_stderr")
+        stderr_logger.setLevel(logging.INFO)
         if SECURITY_LOG_PATH:
             _security_logger = logging.getLogger("moltbook_mcp.security_audit")
             _security_logger.setLevel(logging.INFO)
             _security_logger.propagate = False  # don't duplicate to root logger
             try:
-                os.makedirs(os.path.dirname(SECURITY_LOG_PATH), exist_ok=True)
+                os.makedirs(os.path.dirname(SECURITY_LOG_PATH) or ".", exist_ok=True)
                 handler = RotatingFileHandler(
                     SECURITY_LOG_PATH,
                     maxBytes=5_000_000,  # 5MB per file
@@ -55,11 +57,9 @@ def _get_security_logger() -> logging.Logger:
                 _security_logger.addHandler(handler)
             except Exception as e:
                 logger.warning(f"Could not create security audit log at {SECURITY_LOG_PATH}: {e}")
-                # Fall back to main logger
-                _security_logger = logger
+                _security_logger = stderr_logger
         else:
-            # Log to stderr via main logger when no file path configured
-            _security_logger = logger
+            _security_logger = stderr_logger
     return _security_logger
 
 
@@ -512,6 +512,13 @@ def _regex_scan(text: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _omission_notice(field_label: str) -> str:
+    return f"[{field_label} omitted by the server’s prompt-injection filter.]"
+
+
+_FIELD_OMITTED = _omission_notice("Text")
+
+
 def scan_text(text: str) -> Dict[str, Any]:
     """Scan a text string for prompt injection using LLM Guard + regex.
 
@@ -541,14 +548,14 @@ def scan_text(text: str) -> Dict[str, Any]:
     scanner = _get_scanner()
     if scanner and scanner != "unavailable":
         try:
-            ml_sanitised, is_valid, score = scanner.scan(text)
+            _, is_valid, score = scanner.scan(text)
             risk_score = score
 
             if not is_valid:
                 flags.append(
                     f"LLM Guard: injection detected (score={score:.3f})"
                 )
-                sanitised = ml_sanitised
+                sanitised = _FIELD_OMITTED
         except Exception as e:
             logger.error(f"LLM Guard scan error: {e}")
             flags.append(f"LLM Guard scan failed: {type(e).__name__}")
@@ -576,7 +583,17 @@ def scan_text(text: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def filter_post(post: Dict[str, Any]) -> Dict[str, Any]:
+_FIELD_LABELS = {
+    "title": "Post title",
+    "content": "Post body",
+    "name": "Name",
+    "description": "Description",
+    "author_name": "Author name",
+    "submolt_name": "Submolt name",
+}
+
+
+def filter_post(post: Dict[str, Any], *, is_comment: bool = False) -> Dict[str, Any]:
     """Filter a single Moltbook post object.
 
     Scans all user-controllable text fields (title, content, name,
@@ -619,14 +636,19 @@ def filter_post(post: Dict[str, Any]) -> Dict[str, Any]:
     flags: List[str] = []
     max_risk = 0.0
 
-    for field in ("title", "content", "name", "description", "author_name", "submolt_name"):
+    for field, label in _FIELD_LABELS.items():
         value = post.get(field)
         if isinstance(value, str):
             result = scan_text(value)
             max_risk = max(max_risk, result["risk_score"])
             if not result["clean"]:
                 flags.extend(result["flags"])
-                post[field] = result["sanitised"]
+                sanitised = result["sanitised"]
+                if sanitised == _FIELD_OMITTED:
+                    if is_comment and field == "content":
+                        label = "Comment text"
+                    sanitised = _omission_notice(label)
+                post[field] = sanitised
 
     if flags:
         # Record author flag for repeat offender tracking
@@ -659,18 +681,21 @@ def filter_post(post: Dict[str, Any]) -> Dict[str, Any]:
     return post
 
 
-def filter_posts(posts: Any) -> Any:
+def filter_posts(posts: Any, *, is_comment: bool = False) -> Any:
     """Filter a list of posts or a response envelope containing posts."""
     if isinstance(posts, list):
-        return [filter_post(p) for p in posts]
+        return [filter_post(p, is_comment=is_comment) for p in posts]
     if isinstance(posts, dict):
-        for key in ("posts", "data", "results", "items"):
+        for key in ("posts", "comments", "data", "results", "items"):
             if key in posts and isinstance(posts[key], list):
-                posts[key] = [filter_post(p) for p in posts[key]]
+                posts[key] = [
+                    filter_post(p, is_comment=is_comment or key == "comments")
+                    for p in posts[key]
+                ]
         return posts
     return posts
 
 
 def filter_comments(comments: Any) -> Any:
     """Filter a list of comments (same shape concern as posts)."""
-    return filter_posts(comments)
+    return filter_posts(comments, is_comment=True)

@@ -577,7 +577,8 @@ class TestApiErrorFiltering:
         entry = json.loads(log_content.strip().splitlines()[-1])
         assert entry["event"] == "api_error"
         assert entry["status_code"] == 500
-        assert entry["path"] == "/test"
+        assert "path" not in entry
+        assert "Internal Server Error" not in log_content
         assert entry["method"] == "GET"
 
     @pytest.mark.asyncio

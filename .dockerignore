@@ -1,6 +1,8 @@
 .git
 .env
 config/credentials.json
+config/mcp-token
+config/models/
 __pycache__
 *.pyc
 *.md

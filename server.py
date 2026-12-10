@@ -15,12 +15,12 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Callable
+from typing import Optional, List, Dict, Any, Callable, Literal
 from enum import Enum
 
 import httpx
 from pydantic import BaseModel, Field, ConfigDict, field_validator
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.fastmcp import Context
 from starlette.responses import JSONResponse
 
 try:
@@ -29,6 +29,7 @@ except ImportError:
     anthropic = None  # type: ignore[assignment]
 
 from content_filter import filter_posts, filter_post, filter_comments, scan_text, log_security_event
+from security_policy import PolicyMCP, SecurityPolicy, authorize_publication
 
 # ---------------------------------------------------------------------------
 # Logging configuration
@@ -39,6 +40,10 @@ logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
+# SDK debug logs include request payloads. HTTPX request logs include raw URLs.
+logging.getLogger("mcp").setLevel(logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -145,17 +150,6 @@ async def _api_request(
             method, url, headers=headers, json=json_body, params=params, timeout=30.0
         )
 
-        # Log raw response for write operations (diagnostic for challenge debugging)
-        if method in ("POST", "PUT", "PATCH"):
-            log_security_event({
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "event": "write_response_raw",
-                "status_code": response.status_code,
-                "path": path,
-                "method": method,
-                "body_preview": response.text[:500],
-            })
-
         response.raise_for_status()
         data = response.json()
         # Auto-solve verification challenges on write operations
@@ -172,12 +166,10 @@ async def _api_request(
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event": "api_error",
             "status_code": e.response.status_code,
-            "path": path,
             "method": method,
             "flagged": not scan_result["clean"],
             "risk_score": scan_result["risk_score"],
             "flags": scan_result["flags"],
-            "body_preview": scan_result["sanitised"][:200] if not scan_result["clean"] else body_text[:200],
         })
 
         # Check for verification challenges in error responses (e.g. 403 with embedded challenge)
@@ -189,8 +181,8 @@ async def _api_request(
                     error_data = await _auto_verify(client, api_key, error_data)
                     if error_data.get("verification_status") == "verified":
                         return error_data
-            except (json.JSONDecodeError, Exception) as ve:
-                logger.warning(f"Could not parse error response for challenge check: {ve}")
+            except Exception as exc:
+                logger.warning("Could not check error response for challenge (%s)", type(exc).__name__)
 
         # Pass filtered body if flagged
         filtered_body = scan_result["sanitised"] if not scan_result["clean"] else None
@@ -198,7 +190,7 @@ async def _api_request(
     except httpx.TimeoutException:
         return {"error": "Request to Moltbook API timed out. Try again shortly."}
     except Exception as e:
-        logger.error(f"Unexpected API error: {type(e).__name__}: {e}")
+        logger.error("Unexpected API error (%s)", type(e).__name__)
         return {"error": "An unexpected error occurred while communicating with Moltbook."}
 
 
@@ -212,7 +204,7 @@ def _http_error_response(e: httpx.HTTPStatusError, *, filtered_body: str | None 
             body = e.response.json()
         except Exception:
             body = e.response.text[:500]
-    logger.warning(f"HTTP {status} from Moltbook API: {body}")
+    logger.warning("HTTP %s from Moltbook API", status)
     messages = {
         401: "Authentication failed. Check your MOLTBOOK_API_KEY.",
         403: "Forbidden. Account may be suspended or not yet claimed. Check agent status.",
@@ -547,7 +539,6 @@ async def _solve_challenge_llm(challenge_text: str) -> str | None:
         )
 
         answer_text = response.content[0].text.strip()
-        logger.info(f"LLM solver raw response: '{answer_text}'")
 
         if answer_text == "ERROR":
             logger.warning("LLM solver returned ERROR — challenge may be ambiguous")
@@ -556,7 +547,7 @@ async def _solve_challenge_llm(challenge_text: str) -> str | None:
         # Validate: must contain a parseable float (defense against injection)
         number_match = re.search(r"-?\d+\.?\d*", answer_text)
         if not number_match:
-            logger.warning(f"LLM solver returned non-numeric response: '{answer_text}'")
+            logger.warning("LLM solver returned a non-numeric response")
             return None
 
         result = float(number_match.group())
@@ -565,7 +556,7 @@ async def _solve_challenge_llm(challenge_text: str) -> str | None:
         return answer
 
     except Exception as e:
-        logger.warning(f"LLM solver failed: {type(e).__name__}: {e}")
+        logger.warning("LLM solver failed (%s)", type(e).__name__)
         return None
 
 
@@ -593,8 +584,6 @@ async def _solve_challenge(challenge_text: str) -> str | None:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event": "challenge_solved_by_llm",
             "model": CHALLENGE_SOLVER_MODEL,
-            "answer": answer,
-            "challenge_preview": challenge_text[:200],
         })
         return answer
 
@@ -605,8 +594,6 @@ async def _solve_challenge(challenge_text: str) -> str | None:
         log_security_event({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event": "challenge_solved_by_regex",
-            "answer": answer,
-            "challenge_preview": challenge_text[:200],
         })
     return answer
 
@@ -644,29 +631,25 @@ async def _auto_verify(
     if not verification_code or not challenge_text:
         return response_data
 
-    logger.info(f"Verification challenge detected: {challenge_text[:80]}...")
+    logger.info("Verification challenge detected")
     log_security_event({
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "event": "verification_challenge_received",
-        "challenge_text": challenge_text[:200],
-        "verification_code": verification_code,
     })
 
     answer = await _solve_challenge(challenge_text)
     if answer is None:
-        logger.error(f"Failed to solve verification challenge: {challenge_text}")
+        logger.error("Failed to solve verification challenge")
         log_security_event({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event": "verification_challenge_unsolved",
-            "verification_code": verification_code,
-            "challenge_text": challenge_text[:200],
             "error": "Could not parse the math challenge",
         })
         response_data["verification_status"] = "unsolved"
         response_data["verification_error"] = "Could not parse the math challenge"
         return response_data
 
-    logger.info(f"Solved challenge: answer={answer}")
+    logger.info("Solved verification challenge")
 
     url = f"{MOLTBOOK_API_BASE}/verify"
     headers = {"Content-Type": "application/json"}
@@ -690,21 +673,16 @@ async def _auto_verify(
         log_security_event({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event": "verification_challenge_answered",
-            "verification_code": verification_code,
-            "answer": answer,
             "status_code": verify_resp.status_code,
             "result": "verified" if verify_resp.status_code == 200 else "failed",
         })
     except Exception as e:
-        logger.error(f"Verification request failed: {e}")
+        logger.error("Verification request failed (%s)", type(e).__name__)
         response_data["verification_status"] = "error"
         response_data["verification_error"] = str(e)
         log_security_event({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event": "verification_challenge_error",
-            "verification_code": verification_code,
-            "answer": answer,
-            "error": str(e),
         })
 
     return response_data
@@ -724,6 +702,7 @@ async def app_lifespan(app):
         yield {
             "client": client,
             "credentials": credentials,
+            "security_policy": getattr(app, "policy", None),
         }
 
 
@@ -733,8 +712,11 @@ async def app_lifespan(app):
 
 MCP_HOST = os.environ.get("MCP_HOST", "0.0.0.0")
 
-mcp = FastMCP(
+mcp = PolicyMCP(
     "moltbook_mcp",
+    policy=SecurityPolicy.load(os.environ.get(
+        "MOLTBOOK_SECURITY_POLICY_PATH", "/app/config/security-policy.json"
+    )),
     lifespan=app_lifespan,
     host=MCP_HOST,
     port=8080,
@@ -773,6 +755,16 @@ def _get_api_key(ctx: Context) -> str:
         )
 
     return key
+
+
+async def _check_publication(
+    ctx: Context, action: Literal["post", "comment"], fields: tuple[str, ...],
+    api_key: str, *, link: str | None = None,
+) -> None:
+    await authorize_publication(
+        ctx.request_context.lifespan_context["security_policy"], action, fields,
+        (api_key, MCP_AUTH_TOKEN, DASHBOARD_AUTH_TOKEN, ANTHROPIC_API_KEY), link=link,
+    )
 
 
 def _strip_security_metadata(data: Any) -> Any:
@@ -861,8 +853,6 @@ class RateLimiter:
 
 # Create module-level rate limiter instance with platform-correct values
 _rate_limiter = RateLimiter({
-    "post": [(1, 1800)],                # 1 per 30 minutes
-    "comment": [(1, 20), (50, 86400)],  # 1 per 20 sec + 50 per day
     "vote": [(30, 3600)],               # Safety limit (no explicit platform cap)
     "subscribe": [(1, 3600)],           # 1 submolt per hour
 })
@@ -1106,7 +1096,10 @@ async def moltbook_get_post(params: MoltbookGetPostInput, ctx: Context) -> str:
         api_key,
         params={"sort": params.comment_sort.value},
     )
-    post = filter_post(post)
+    if isinstance(post, dict) and isinstance(post.get("post"), dict):
+        post["post"] = filter_post(post["post"])
+    else:
+        post = filter_post(post)
     comments = filter_comments(comments)
     post = _strip_security_metadata(post)
     comments = _strip_security_metadata(comments)
@@ -1224,11 +1217,6 @@ async def moltbook_create_post(params: MoltbookCreatePostInput, ctx: Context) ->
     Returns:
         str: JSON with the created post object.
     """
-    try:
-        _rate_limiter.check("post")
-    except ValueError as e:
-        return json.dumps({"error": str(e)})
-
     client = _get_client(ctx)
     api_key = _get_api_key(ctx)
 
@@ -1238,6 +1226,7 @@ async def moltbook_create_post(params: MoltbookCreatePostInput, ctx: Context) ->
     elif params.content:
         body["content"] = params.content
 
+    await _check_publication(ctx, "post", tuple(body.values()), api_key, link=params.url or None)
     data = await _api_request(client, "POST", "/posts", api_key, json_body=body)
     return json.dumps(data, indent=2)
 
@@ -1262,11 +1251,6 @@ async def moltbook_comment(params: MoltbookCommentInput, ctx: Context) -> str:
     Returns:
         str: JSON with the created comment object.
     """
-    try:
-        _rate_limiter.check("comment")
-    except ValueError as e:
-        return json.dumps({"error": str(e)})
-
     client = _get_client(ctx)
     api_key = _get_api_key(ctx)
 
@@ -1274,6 +1258,7 @@ async def moltbook_comment(params: MoltbookCommentInput, ctx: Context) -> str:
     if params.parent_id:
         body["parent_id"] = params.parent_id
 
+    await _check_publication(ctx, "comment", (*body.values(), params.post_id), api_key)
     data = await _api_request(
         client, "POST", f"/posts/{params.post_id}/comments", api_key, json_body=body
     )

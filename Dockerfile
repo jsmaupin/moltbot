@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY server.py .
 COPY content_filter.py .
+COPY security_policy.py .
 COPY download_model.py .
 
 # Pre-download the DeBERTa prompt injection model during build.

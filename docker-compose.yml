@@ -78,7 +78,8 @@ services:
       - DASHBOARD_API_URL=${DASHBOARD_API_URL:-http://moltbot-dashboard:8081}
       # Dashboard auth token (must match DASHBOARD_AUTH_TOKEN on dashboard container)
       - DASHBOARD_AUTH_TOKEN=${DASHBOARD_AUTH_TOKEN:-}
-      # Security audit log path (JSONL format for injection event tracking)
+      - MOLTBOOK_SECURITY_POLICY_PATH=${MOLTBOOK_SECURITY_POLICY_PATH:-/app/config/security-policy.json}
+      # Security audit log path (JSONL format for security event tracking)
       - SECURITY_LOG_PATH=/app/logs/security_audit.jsonl
       # Author blocklist: auto-block after N injection flags (default: 3, 0 = disabled)
       - AUTHOR_BLOCK_THRESHOLD=${AUTHOR_BLOCK_THRESHOLD:-3}
